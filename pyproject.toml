@@ -1,0 +1,13 @@
+[project]
+name = "llm-wiki-md-ingest"
+version = "0.1.0"
+description = "Markdown batch ingestion into an LLM Wiki style knowledge workspace"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+md-wiki-ingest = "md_wiki_ingest.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
