@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from .dify import DifyWorkflowConfig, DifyWorkflowGenerator, GeneratedFile
+from .dify import DifyWorkflowConfig, DifyWorkflowGenerator, sha256_text
 from .models import IngestedDocument
 from .parsers import SUPPORTED_EXTENSIONS, parse_source_document
 from .source_identity import source_identity_for_path, source_summary_slug_from_identity
@@ -17,6 +17,7 @@ WIKI_TYPE_DIRS = {
     "source": "sources",
     "entity": "entities",
     "concept": "concepts",
+    "chunk": "chunks",
     "collection": "collections",
     "query": "queries",
     "comparison": "comparisons",
@@ -50,6 +51,7 @@ def ensure_workspace(root: Path) -> None:
         "wiki/sources",
         "wiki/entities",
         "wiki/concepts",
+        "wiki/chunks",
         "wiki/collections",
         "wiki/queries",
         "wiki/comparisons",
@@ -89,6 +91,7 @@ def default_schema() -> str:
 |------|-----------|---------|
 | entity | wiki/entities/ | Named things such as people, tools, organizations, datasets, standards, products |
 | concept | wiki/concepts/ | Ideas, techniques, methods, mechanisms, abstractions |
+| chunk | wiki/chunks/ | Persistent document chunks containing AI extraction and original extracted text |
 | collection | wiki/collections/ | Folder-level groupings that preserve imported directory hierarchy |
 | source | wiki/sources/ | Source documents uploaded under raw/sources/ |
 | query | wiki/queries/ | Open questions under active investigation |
@@ -246,6 +249,51 @@ def source_summary_markdown(
         body.rstrip(),
         "",
     ])
+
+
+def chunk_source_index_markdown(
+    *,
+    source_identity: str,
+    source_slug: str,
+    sha256: str,
+    parser: str,
+    chunk_slugs: list[str],
+    total_chunks: int,
+    directory_context: DirectoryContext | None,
+) -> str:
+    related = [directory_context.slug] if directory_context else []
+    lines = [
+        frontmatter("source", f"Source: {source_identity}", [source_identity], related),
+        "",
+        f"# Source: {source_identity}",
+        "",
+        "## Source Metadata",
+        "",
+        f"- Original file: `raw/sources/{source_identity}`",
+        f"- Source summary slug: `{source_slug}`",
+        f"- Parser: `{parser}`",
+        f"- SHA256: `{sha256}`",
+        f"- Completed chunks: {len(chunk_slugs)} / {total_chunks}",
+        "",
+    ]
+    if directory_context:
+        lines.extend([
+            "## Directory Context",
+            "",
+            f"- Parent folder: [[{directory_context.slug}]] - {directory_context.identity}",
+            "",
+        ])
+    lines.extend(["## Document Chunks", ""])
+    lines.extend(
+        f"- [[{chunk_slug}]] - Chunk {index:04d}"
+        for index, chunk_slug in enumerate(chunk_slugs, start=1)
+    )
+    lines.extend([
+        "",
+        "Each chunk page preserves its extracted source text and its Dify knowledge extraction.",
+        "",
+    ])
+    return "\n".join(lines)
 
 
 def concept_markdown(title: str, slug: str, source_identity: str, source_slug: str) -> str:
@@ -572,155 +620,180 @@ def ingest_with_dify(
     size_bytes: int,
     directory_context: DirectoryContext | None = None,
 ) -> tuple[int, int]:
-    analysis = dify.analyze_source(
-        source_identity=source_identity,
-        source_text=source_text,
-    )
-    files = dify.generate_files(
-        source_identity=source_identity,
-        source_summary_path=source_summary_path,
-        analysis=analysis,
-        today=today(),
-    )
-    files = [
-        GeneratedFile(
-            f.relative_path,
-            add_directory_context_to_markdown(
-                repair_generated_frontmatter(f.content, source_identity),
-                directory_context if f.relative_path == source_summary_path else None,
-            ),
-        )
-        for f in files
-    ]
-    written = write_generated_files(workspace, files)
+    chunks = dify.split_source(source_text)
+    total_chunks = len(chunks)
+    source_path = workspace / source_summary_path
+    completed_slugs: list[str] = []
 
-    if source_summary_path not in written:
-        fallback_links = extract_wikilinks(source_text)
-        fallback = source_summary_markdown(
-            title=markdown_title(source_text, raw_path.stem),
+    source_doc_id = db.upsert_document(
+        title=f"Source: {source_identity}",
+        slug=source_slug,
+        source_path=source.resolve(),
+        raw_path=raw_path.resolve(),
+        wiki_path=source_path.resolve(),
+        sha256=sha256,
+        size_bytes=size_bytes,
+    )
+    update_chunk_source_page(
+        source_path=source_path,
+        db=db,
+        source_doc_id=source_doc_id,
+        source_identity=source_identity,
+        source_slug=source_slug,
+        sha256=sha256,
+        parser=parser,
+        completed_slugs=completed_slugs,
+        total_chunks=total_chunks,
+        directory_context=directory_context,
+    )
+
+    expected_paths: set[Path] = set()
+    for chunk_number, chunk_text in enumerate(chunks, start=1):
+        chunk_slug = f"{source_slug}--chunk-{chunk_number:04d}"
+        relative_path = Path("wiki") / "chunks" / source_slug / f"chunk-{chunk_number:04d}.md"
+        chunk_path = workspace / relative_path
+        expected_paths.add(chunk_path.resolve())
+        chunk_hash = sha256_text(chunk_text)
+
+        if reusable_chunk_file(
+            chunk_path,
+            source_sha256=sha256,
+            chunk_sha256=chunk_hash,
+            chunk_number=chunk_number,
+            total_chunks=total_chunks,
+        ):
+            content = chunk_path.read_text(encoding="utf-8")
+        else:
+            generated = dify.generate_chunk_file(
+                source_identity=source_identity,
+                source_slug=source_slug,
+                source_sha256=sha256,
+                chunk_text=chunk_text,
+                chunk_number=chunk_number,
+                total_chunks=total_chunks,
+                today=today(),
+            )
+            content = generated.content
+            atomic_write_text(chunk_path, content)
+
+        page_title = extract_page_title(content, chunk_slug)
+        page_links = extract_wikilinks(content)
+        chunk_doc_id = db.upsert_document(
+            title=page_title,
+            slug=chunk_slug,
+            source_path=source.resolve(),
+            raw_path=raw_path.resolve(),
+            wiki_path=chunk_path.resolve(),
+            sha256=f"{sha256}:{chunk_hash}",
+            size_bytes=len(content.encode("utf-8")),
+        )
+        concept_links = [link for link in page_links if link[1] != source_slug]
+        ensure_link_target_pages(workspace, db, concept_links, source_identity, source_slug)
+        db.replace_links(chunk_doc_id, page_links)
+
+        completed_slugs.append(chunk_slug)
+        update_chunk_source_page(
+            source_path=source_path,
+            db=db,
+            source_doc_id=source_doc_id,
             source_identity=source_identity,
             source_slug=source_slug,
             sha256=sha256,
-            body=analysis or source_text,
-            links=fallback_links,
             parser=parser,
+            completed_slugs=completed_slugs,
+            total_chunks=total_chunks,
             directory_context=directory_context,
         )
-        target = workspace / source_summary_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(fallback, encoding="utf-8")
-        written[source_summary_path] = fallback
 
-    source_doc_id = 0
-    source_link_count = 0
-    for rel_path, content in written.items():
-        if is_aggregate_path(rel_path):
-            continue
-        full_path = workspace / rel_path
-        page_type = infer_type_from_wiki_path(rel_path)
-        page_slug = Path(rel_path).stem
-        page_title = extract_page_title(content, page_slug)
-        page_links = extract_wikilinks(content)
-        if page_type == "source" and rel_path == source_summary_path:
-            title = f"Source: {source_identity}"
-            source_path = source.resolve()
-            raw_doc_path = raw_path.resolve()
-            digest = sha256
-            bytes_count = size_bytes
-        else:
-            title = page_title
-            source_path = Path("")
-            raw_doc_path = Path("")
-            digest = "generated-by-dify"
-            bytes_count = len(content.encode("utf-8"))
-        doc_id = db.upsert_document(
-            title=title,
-            slug=page_slug,
-            source_path=source_path,
-            raw_path=raw_doc_path,
-            wiki_path=full_path.resolve(),
-            sha256=digest,
-            size_bytes=bytes_count,
-        )
-        db.replace_links(doc_id, page_links)
-        if page_type == "source" and rel_path == source_summary_path:
-            source_doc_id = doc_id
-            source_link_count = len(page_links)
-
-    if source_doc_id == 0:
-        source_path = workspace / source_summary_path
-        source_doc_id = db.upsert_document(
-            title=f"Source: {source_identity}",
-            slug=source_slug,
-            source_path=source.resolve(),
-            raw_path=raw_path.resolve(),
-            wiki_path=source_path.resolve(),
-            sha256=sha256,
-            size_bytes=size_bytes,
-        )
-        source_link_count = len(extract_wikilinks(read_optional(source_path)))
-    ensure_link_target_pages(workspace, db, extract_wikilinks(read_optional(workspace / source_summary_path)), source_identity, source_slug)
-    return source_doc_id, source_link_count
+    remove_stale_chunk_files(workspace, db, source_slug, expected_paths)
+    db.refresh_resolved_links()
+    db.conn.commit()
+    return source_doc_id, len(completed_slugs)
 
 
-def repair_generated_frontmatter(content: str, source_identity: str) -> str:
+def update_chunk_source_page(
+    *,
+    source_path: Path,
+    db: WikiDatabase,
+    source_doc_id: int,
+    source_identity: str,
+    source_slug: str,
+    sha256: str,
+    parser: str,
+    completed_slugs: list[str],
+    total_chunks: int,
+    directory_context: DirectoryContext | None,
+) -> None:
+    content = chunk_source_index_markdown(
+        source_identity=source_identity,
+        source_slug=source_slug,
+        sha256=sha256,
+        parser=parser,
+        chunk_slugs=completed_slugs,
+        total_chunks=total_chunks,
+        directory_context=directory_context,
+    )
+    atomic_write_text(source_path, content)
+    db.replace_links(source_doc_id, extract_wikilinks(content))
+
+
+def reusable_chunk_file(
+    path: Path,
+    *,
+    source_sha256: str,
+    chunk_sha256: str,
+    chunk_number: int,
+    total_chunks: int,
+) -> bool:
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    metadata = frontmatter_values(content)
+    return (
+        metadata.get("source_sha256") == source_sha256
+        and metadata.get("chunk_sha256") == chunk_sha256
+        and metadata.get("chunk_number") == str(chunk_number)
+        and metadata.get("total_chunks") == str(total_chunks)
+    )
+
+
+def frontmatter_values(content: str) -> dict[str, str]:
     lines = content.splitlines()
     if not lines or lines[0].strip() != "---":
-        return content
-    end = None
-    for i in range(1, min(len(lines), 80)):
-        if lines[i].strip() == "---":
-            end = i
+        return {}
+    values: dict[str, str] = {}
+    for line in lines[1:80]:
+        if line.strip() == "---":
             break
-    if end is None:
-        return content
-
-    fm = lines[1:end]
-    body = lines[end:]
-    source_line = f'sources: ["{source_identity}"]'
-    replaced = False
-    repaired: list[str] = []
-    for line in fm:
-        if line.strip().startswith("sources:"):
-            value = line.split(":", 1)[1].strip()
-            if value in {"[]", "", "null", "None"}:
-                repaired.append(source_line)
-            elif source_identity not in value:
-                repaired.append(source_line)
-            else:
-                repaired.append(line)
-            replaced = True
-        else:
-            repaired.append(line)
-    if not replaced:
-        repaired.append(source_line)
-    return "\n".join(["---", *repaired, *body]) + ("\n" if content.endswith("\n") else "")
-
-
-def write_generated_files(workspace: Path, files: list[GeneratedFile]) -> dict[str, str]:
-    written: dict[str, str] = {}
-    for generated in files:
-        rel = generated.relative_path
-        target = workspace / rel
-        try:
-            target.resolve().relative_to(workspace.resolve())
-        except ValueError:
+        if ":" not in line:
             continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(generated.content, encoding="utf-8")
-        written[rel] = generated.content
-    return written
+        key, value = line.split(":", 1)
+        values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
 
 
-def read_optional(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(content, encoding="utf-8")
+    temporary.replace(path)
 
 
-def is_aggregate_path(path: str) -> bool:
-    return path in {"wiki/index.md", "wiki/log.md", "wiki/overview.md"}
+def remove_stale_chunk_files(
+    workspace: Path,
+    db: WikiDatabase,
+    source_slug: str,
+    expected_paths: set[Path],
+) -> None:
+    chunk_dir = workspace / "wiki" / "chunks" / source_slug
+    if not chunk_dir.exists():
+        return
+    for path in chunk_dir.glob("chunk-*.md"):
+        if path.resolve() in expected_paths:
+            continue
+        db.delete_document_by_wiki_path(path.resolve())
+        path.unlink()
 
 
 def extract_page_title(content: str, fallback_slug: str) -> str:
@@ -731,6 +804,16 @@ def extract_page_title(content: str, fallback_slug: str) -> str:
             if value:
                 return value
     return markdown_title(content, fallback_slug.replace("-", " "))
+
+
+def extract_page_slug(content: str, fallback_slug: str) -> str:
+    for line in content.splitlines()[:40]:
+        stripped = line.strip()
+        if stripped.lower().startswith("chunk_id:"):
+            value = stripped.split(":", 1)[1].strip().strip('"').strip("'")
+            if value:
+                return value
+    return fallback_slug
 
 
 def ensure_link_target_pages(
@@ -806,13 +889,14 @@ def update_overview(workspace: Path, db: WikiDatabase) -> None:
     docs = db.list_documents()
     source_count = sum(1 for d in docs if infer_type_from_wiki_path(d["wiki_path"]) == "source")
     concept_count = sum(1 for d in docs if infer_type_from_wiki_path(d["wiki_path"]) == "concept")
+    chunk_count = sum(1 for d in docs if infer_type_from_wiki_path(d["wiki_path"]) == "chunk")
     collection_count = sum(1 for d in docs if infer_type_from_wiki_path(d["wiki_path"]) == "collection")
     content = "\n".join([
         frontmatter("overview", "Overview", [], []),
         "",
         "# Overview",
         "",
-        f"This wiki contains {source_count} source page(s), {concept_count} concept page(s), and {collection_count} collection page(s).",
+        f"This wiki contains {source_count} source page(s), {chunk_count} persistent chunk page(s), {concept_count} concept page(s), and {collection_count} collection page(s).",
         "",
         "Use [[index]] to browse the generated LLM Wiki structure.",
         "",

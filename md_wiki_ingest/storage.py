@@ -89,6 +89,10 @@ class WikiDatabase:
         self.conn.commit()
         return int(row["id"])
 
+    def delete_document_by_wiki_path(self, wiki_path: Path) -> None:
+        self.conn.execute("DELETE FROM documents WHERE wiki_path = ?", (str(wiki_path),))
+        self.conn.commit()
+
     def replace_links(
         self,
         from_doc_id: int,

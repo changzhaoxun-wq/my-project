@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+
 
 @dataclass(frozen=True)
 class GeneratedFile:
@@ -62,75 +64,52 @@ class DifyWorkflowGenerator:
     def __init__(self, config: DifyWorkflowConfig) -> None:
         self.config = config
 
-    def analyze_source(
-        self,
-        *,
-        source_identity: str,
-        source_text: str,
-    ) -> str:
-        chunks = split_text_chunks(
+    def split_source(self, source_text: str) -> list[str]:
+        return split_text_chunks(
             source_text,
             chunk_chars=self.config.max_input_chars,
             chunk_overlap=self.config.chunk_overlap,
             max_chunks=self.config.max_chunks,
         )
-        analyses = [
-            self._run_task(
-                task="analyze_chunk",
-                source_identity=source_identity,
-                content=chunk,
-                chunk_number=index,
-                total_chunks=len(chunks),
-                output_limit=min(
-                    self.config.max_output_chars,
-                    max(500, self.config.max_input_chars // 3),
-                    1_500,
-                ),
-            )
-            for index, chunk in enumerate(chunks, start=1)
-        ]
-        return self._reduce_analyses(source_identity, analyses)
 
-    def generate_files(
+    def generate_chunk_file(
         self,
         *,
         source_identity: str,
-        source_summary_path: str,
-        analysis: str,
+        source_slug: str,
+        source_sha256: str,
+        chunk_text: str,
+        chunk_number: int,
+        total_chunks: int,
         today: str,
-    ) -> list[GeneratedFile]:
-        output = self._run_task(
-            task="generate_source_page",
+    ) -> GeneratedFile:
+        chunk_slug = f"{source_slug}--chunk-{chunk_number:04d}"
+        relative_path = f"wiki/chunks/{source_slug}/chunk-{chunk_number:04d}.md"
+        analysis = self._run_task(
+            task="generate_chunk_page",
             source_identity=source_identity,
-            content=analysis,
-            source_summary_path=source_summary_path,
+            content=chunk_text,
+            chunk_number=chunk_number,
+            total_chunks=total_chunks,
+            source_summary_path=relative_path,
             today=today,
             output_limit=self.config.max_output_chars,
         )
-        return [GeneratedFile(source_summary_path, normalize_source_page(output, source_identity, today))]
-
-    def _reduce_analyses(self, source_identity: str, analyses: list[str]) -> str:
-        current = [item.strip() for item in analyses if item.strip()]
-        if not current:
-            return ""
-        while len(current) > 1:
-            batches = pack_text_batches(current, self.config.max_input_chars)
-            current = [
-                self._run_task(
-                    task="synthesize_analysis",
-                    source_identity=source_identity,
-                    content=batch,
-                    chunk_number=index,
-                    total_chunks=len(batches),
-                    output_limit=min(
-                        self.config.max_output_chars,
-                        max(500, self.config.max_input_chars // 2),
-                        2_500,
-                    ),
-                )
-                for index, batch in enumerate(batches, start=1)
-            ]
-        return current[0]
+        return GeneratedFile(
+            relative_path,
+            chunk_markdown(
+                source_identity=source_identity,
+                source_slug=source_slug,
+                source_sha256=source_sha256,
+                chunk_sha256=sha256_text(chunk_text),
+                chunk_slug=chunk_slug,
+                chunk_number=chunk_number,
+                total_chunks=total_chunks,
+                analysis=analysis,
+                source_text=chunk_text,
+                today=today,
+            ),
+        )
 
     def _run_task(
         self,
@@ -138,16 +117,13 @@ class DifyWorkflowGenerator:
         task: str,
         source_identity: str,
         content: str,
-        chunk_number: int = 1,
-        total_chunks: int = 1,
-        source_summary_path: str = "",
-        today: str = "",
-        output_limit: int | None = None,
+        chunk_number: int,
+        total_chunks: int,
+        source_summary_path: str,
+        today: str,
+        output_limit: int,
     ) -> str:
-        effective_output_limit = min(
-            output_limit or self.config.max_output_chars,
-            self.config.max_output_chars,
-        )
+        effective_output_limit = min(output_limit, self.config.max_output_chars)
         inputs = {
             "task": task,
             "source_identity": clip_text(source_identity, 500),
@@ -159,11 +135,7 @@ class DifyWorkflowGenerator:
             "output_limit": str(effective_output_limit),
         }
         payload = json.dumps(
-            {
-                "inputs": inputs,
-                "response_mode": "blocking",
-                "user": self.config.user,
-            },
+            {"inputs": inputs, "response_mode": "blocking", "user": self.config.user},
             ensure_ascii=False,
         ).encode("utf-8")
         request = urllib.request.Request(
@@ -220,47 +192,66 @@ def clip_text(text: str, max_chars: int) -> str:
     return text[:max_chars].rstrip()
 
 
-def pack_text_batches(items: list[str], max_chars: int) -> list[str]:
-    batches: list[str] = []
-    current: list[str] = []
-    current_size = 0
-    for item in items:
-        item = clip_text(item, max_chars)
-        extra = len(item) + (2 if current else 0)
-        if current and current_size + extra > max_chars:
-            batches.append("\n\n".join(current))
-            current = []
-            current_size = 0
-        current.append(item)
-        current_size += len(item) + (2 if len(current) > 1 else 0)
-    if current:
-        batches.append("\n\n".join(current))
-    return batches
-
-
-def normalize_source_page(content: str, source_identity: str, today: str) -> str:
-    content = content.strip()
-    if content.startswith("---"):
-        return content + "\n"
-    safe_title = source_identity.replace('"', '\\"')
+def chunk_markdown(
+    *,
+    source_identity: str,
+    source_slug: str,
+    source_sha256: str,
+    chunk_sha256: str,
+    chunk_slug: str,
+    chunk_number: int,
+    total_chunks: int,
+    analysis: str,
+    source_text: str,
+    today: str,
+) -> str:
+    safe_source = source_identity.replace('"', '\\"')
+    clean_analysis = strip_markdown_fence(analysis)
     return "\n".join(
         [
             "---",
-            "type: source",
-            f'title: "Source: {safe_title}"',
+            "type: chunk",
+            f'title: "{safe_source} - Chunk {chunk_number:04d}"',
             f"created: {today}",
             f"updated: {today}",
             "tags: []",
-            "related: []",
-            f'sources: ["{safe_title}"]',
+            f"related: [{source_slug}]",
+            f'sources: ["{safe_source}"]',
+            f'source_sha256: "{source_sha256}"',
+            f'chunk_sha256: "{chunk_sha256}"',
+            f'chunk_id: "{chunk_slug}"',
+            f"chunk_number: {chunk_number}",
+            f"total_chunks: {total_chunks}",
             "---",
             "",
-            f"# Source: {source_identity}",
+            f"# {source_identity} - Chunk {chunk_number:04d}",
             "",
-            content,
+            f"- Source page: [[{source_slug}]]",
+            f"- Position: {chunk_number} / {total_chunks}",
+            "",
+            "## Knowledge Extraction",
+            "",
+            clean_analysis,
+            "",
+            "## Extracted Source Text",
+            "",
+            source_text.strip(),
             "",
         ]
     )
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def strip_markdown_fence(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```") and text.endswith("```"):
+        lines = text.splitlines()
+        return "\n".join(lines[1:-1]).strip()
+    return text
+
 
 def split_text_chunks(text: str, *, chunk_chars: int, chunk_overlap: int, max_chunks: int = 0) -> list[str]:
     text = text.strip()
@@ -291,4 +282,3 @@ def choose_chunk_end(text: str, start: int, hard_end: int, chunk_chars: int) -> 
     candidates = [text.rfind(separator, soft_floor, hard_end) for separator in ("\n\n", "\n#", "\n", ". ")]
     best = max(candidates)
     return best + 1 if best > soft_floor else hard_end
-

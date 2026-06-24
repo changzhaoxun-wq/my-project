@@ -29,6 +29,7 @@ knowledge_base/
 │   ├── overview.md     # 全局概览
 │   ├── sources/        # 每个原始资料的 source summary
 │   ├── concepts/       # 从 [[wikilink]] 生成的知识点页
+│   ├── chunks/         # 每个文档分块的知识提取和原始提取文本
 │   ├── collections/    # 批量文件夹导入时生成的目录层级页
 │   ├── entities/
 │   ├── queries/
@@ -63,7 +64,7 @@ python -m md_wiki_ingest.cli --workspace /tmp/kb status
 
 项目通过服务器上已发布的 Dify Workflow API 调用 DeepSeek，不包含本地模型加载代码。项目会把大文档切成小块，每次默认最多发送 6000 字符，并把单次返回硬限制在 5000 字符。
 
-在 Dify Workflow 的 Start 节点创建以下文本变量：
+在 Dify Workflow 的 User Input 节点创建以下文本变量：
 
 ```text
 task
@@ -76,22 +77,7 @@ today
 output_limit
 ```
 
-使用条件分支按 `task` 路由：
-
-```text
-analyze_chunk
-  分析一个文档分块，输出精简摘要、实体、概念和关系。
-  严格控制在 output_limit 字符以内。
-
-synthesize_analysis
-  合并多个分块摘要，去重后输出整篇文档摘要。
-  严格控制在 output_limit 字符以内。
-
-generate_source_page
-  根据整篇摘要生成一个标准 Markdown source 页面。
-  正文使用 [[wikilink]] 标记重要概念。
-  严格控制在 output_limit 字符以内。
-```
+工作流只需要一条路径：`User Input -> DeepSeek LLM -> Output`。项目发送的 `task` 固定为 `generate_chunk_page`。每个文档分块单独调用 Dify，并永久保存为 `wiki/chunks/<source-slug>/chunk-NNNN.md`；文档主页只生成 chunk 导航，不做全篇总结。
 
 End 节点必须提供名为 `text` 的字符串输出变量。完整节点提示词模板见 [`docs/dify-workflow.md`](docs/dify-workflow.md)。Workflow 发布后，配置：
 
@@ -112,7 +98,7 @@ python -m md_wiki_ingest.cli \
   --dify-chunk-overlap 400
 ```
 
-输入在项目端硬限制为 8000 字符以内，输出硬限制为 5000 字符以内。大文档采用逐块分析和多轮归并，不会把整份 PDF/Word 一次发送给 Dify。可通过 `--dify-output-key` 修改 End 节点输出变量名。
+输入在项目端硬限制为 8000 字符以内，单个 chunk 的 Dify 输出硬限制为 5000 字符以内。项目不会执行全篇汇总；每个 chunk 页面同时保存模型提取结果和对应的原始提取文本，因此几百页文档不会被压缩成一个短摘要。每次 Dify 成功返回后，该 chunk 会立即原子写入 Markdown、提交 SQLite，并刷新 source 进度页。中途失败后使用同一命令重跑，项目会根据 `source_sha256` 和 `chunk_sha256` 跳过已完成块，从缺失块继续。可通过 `--dify-output-key` 修改 Output 节点变量名。
 
 ## HTTP 接口
 
@@ -139,8 +125,9 @@ python tests/dify_test.py
 
 - 单个 Markdown / PDF / Word 入库成功；
 - 文件夹批量入库成功；
-- 原始资料保留在 `raw/sources/`，知识文件按 LLM Wiki 路由到 `wiki/sources/`、`wiki/concepts/`、`wiki/collections/`；
+- 原始资料保留在 `raw/sources/`，知识文件按 LLM Wiki 路由到 `wiki/sources/`、`wiki/chunks/`、`wiki/concepts/`、`wiki/collections/`；
 - `[[B]]`、`[[B|别名]]`、`[[B#章节]]` 关系解析入库并可查询；
 - 大文件夹的子目录会生成 collection 页面，文档和上级文件夹的从属关系写入 SQLite links 表；
+- Dify 每块成功后立即落盘并提交数据库，中断重跑不会重复请求哈希一致的已完成块；
 - `raw/` 下原始资料 chmod 为只读；
-- `raw/sources`、`raw/assets`、`wiki/sources`、`wiki/concepts`、`wiki/collections`、`wiki/index.md`、`wiki/log.md`、`wiki/overview.md`、`schema.md`、`purpose.md` 结构存在。
+- `raw/sources`、`raw/assets`、`wiki/sources`、`wiki/chunks`、`wiki/concepts`、`wiki/collections`、`wiki/index.md`、`wiki/log.md`、`wiki/overview.md`、`schema.md`、`purpose.md` 结构存在。
