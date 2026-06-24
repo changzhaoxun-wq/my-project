@@ -1,2 +1,0 @@
-[console_scripts]
-md-wiki-ingest = md_wiki_ingest.cli:main

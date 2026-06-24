@@ -102,8 +102,15 @@ class WikiDatabase:
               ?, ?, ?, ?,
               (SELECT id FROM documents
                WHERE (slug = ? OR title = ?)
-                 AND wiki_path LIKE '%/wiki/concepts/%'
-               ORDER BY id LIMIT 1)
+               ORDER BY
+                 CASE
+                   WHEN wiki_path LIKE '%/wiki/concepts/%' THEN 0
+                   WHEN wiki_path LIKE '%/wiki/sources/%' THEN 1
+                   WHEN wiki_path LIKE '%/wiki/entities/%' THEN 2
+                   ELSE 3
+                 END,
+                 id
+               LIMIT 1)
             )
             """,
             [
@@ -121,8 +128,14 @@ class WikiDatabase:
             SET to_doc_id = (
               SELECT id FROM documents
               WHERE (documents.slug = links.target_slug OR documents.title = links.target_title)
-                AND documents.wiki_path LIKE '%/wiki/concepts/%'
-              ORDER BY id
+              ORDER BY
+                CASE
+                  WHEN documents.wiki_path LIKE '%/wiki/concepts/%' THEN 0
+                  WHEN documents.wiki_path LIKE '%/wiki/sources/%' THEN 1
+                  WHEN documents.wiki_path LIKE '%/wiki/entities/%' THEN 2
+                  ELSE 3
+                END,
+                id
               LIMIT 1
             )
             """

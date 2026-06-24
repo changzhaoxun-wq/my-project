@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
-from .llm import LocalLlmConfig
+from .dify import DifyWorkflowConfig
 from .pipeline import ensure_workspace, ingest_path, workspace_status
 from .server import run_server
 from .storage import WikiDatabase
@@ -17,17 +18,28 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_ingest(args: argparse.Namespace) -> int:
-    llm_config = None
-    if args.use_llm:
-        llm_config = LocalLlmConfig(
-            model_path=Path(args.llm_model),
-            max_source_chars=args.llm_max_source_chars,
-            analysis_tokens=args.llm_analysis_tokens,
-            generation_tokens=args.llm_generation_tokens,
-            temperature=args.llm_temperature,
-            reasoning=args.llm_reasoning,
+    dify_config = None
+    if args.use_dify:
+        base_url = args.dify_base_url or os.environ.get("DIFY_BASE_URL", "")
+        api_key = args.dify_api_key or os.environ.get("DIFY_API_KEY", "")
+        if not base_url or not api_key:
+            raise SystemExit(
+                "Dify mode requires --dify-base-url/--dify-api-key "
+                "or DIFY_BASE_URL/DIFY_API_KEY environment variables"
+            )
+        dify_config = DifyWorkflowConfig(
+            base_url=base_url,
+            api_key=api_key,
+            output_key=args.dify_output_key,
+            user=args.dify_user,
+            timeout_seconds=args.dify_timeout,
+            max_input_chars=min(args.dify_max_input_chars, 8_000),
+            max_output_chars=min(args.dify_max_output_chars, 5_000),
+            chunk_overlap=args.dify_chunk_overlap,
+            max_chunks=args.dify_max_chunks,
+            retries=args.dify_retries,
         )
-    docs = ingest_path(Path(args.workspace), Path(args.input), llm_config=llm_config)
+    docs = ingest_path(Path(args.workspace), Path(args.input), dify_config=dify_config)
     payload = {
         "ok": True,
         "count": len(docs),
@@ -74,13 +86,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     ingest_p = sub.add_parser("ingest", help="Ingest one document file or a folder")
     ingest_p.add_argument("input", help="MD/PDF/Word file or folder")
-    ingest_p.add_argument("--use-llm", action="store_true", help="Use local gpt-oss model to generate LLM Wiki pages")
-    ingest_p.add_argument("--llm-model", default="/home/changzhaoxun/713/techmanualqa/models/gpt-oss-20b", help="Local HuggingFace model path")
-    ingest_p.add_argument("--llm-max-source-chars", type=int, default=60000, help="Max extracted source characters sent to the model per source")
-    ingest_p.add_argument("--llm-analysis-tokens", type=int, default=1024, help="Max new tokens for Stage 1 analysis")
-    ingest_p.add_argument("--llm-generation-tokens", type=int, default=4096, help="Max new tokens for Stage 2 FILE-block generation")
-    ingest_p.add_argument("--llm-temperature", type=float, default=0.2, help="Generation temperature")
-    ingest_p.add_argument("--llm-reasoning", choices=["low", "medium", "high"], default="low", help="gpt-oss reasoning effort hint")
+    ingest_p.add_argument("--use-dify", action="store_true", help="Use a published Dify Workflow API to generate LLM Wiki pages")
+    ingest_p.add_argument("--dify-base-url", help="Dify API base URL, usually http(s)://host/v1; defaults to DIFY_BASE_URL")
+    ingest_p.add_argument("--dify-api-key", help="Dify Workflow API key; defaults to DIFY_API_KEY")
+    ingest_p.add_argument("--dify-output-key", default="text", help="Workflow End node output variable containing generated text")
+    ingest_p.add_argument("--dify-user", default="llm-wiki-ingest", help="Dify API end-user identifier")
+    ingest_p.add_argument("--dify-timeout", type=int, default=120, help="Timeout seconds for one blocking workflow call")
+    ingest_p.add_argument("--dify-retries", type=int, default=2, help="Retries for transient Dify API failures")
+    ingest_p.add_argument("--dify-max-input-chars", type=int, default=6000, help="Characters sent in one Dify call; hard-capped at 8000")
+    ingest_p.add_argument("--dify-max-output-chars", type=int, default=5000, help="Characters accepted from one Dify call; hard-capped at 5000")
+    ingest_p.add_argument("--dify-chunk-overlap", type=int, default=400, help="Overlapping characters between Dify input chunks")
+    ingest_p.add_argument("--dify-max-chunks", type=int, default=0, help="Maximum Dify chunks per source; 0 means no limit")
     ingest_p.set_defaults(func=cmd_ingest)
 
     links_p = sub.add_parser("links", help="List parsed wikilink relations")

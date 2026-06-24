@@ -2,7 +2,7 @@
 
 一个只聚焦 DOD 的轻量实现：批量导入 Markdown / PDF / Word，解析 `[[wikilink]]` 交叉引用，把关系写入 SQLite，并生成符合 LLM Wiki 三层目录的 Markdown 知识库。
 
-实现方式对齐 `/home/changzhaoxun/Project/llm_wiki` 的核心资料路由：原始文件进入 `raw/sources/`，每个资料生成 `wiki/sources/<source-summary-slug>.md`，从 `[[wikilink]]` 派生的知识点进入 `wiki/concepts/`，并维护 `wiki/index.md`、`wiki/log.md`、`wiki/overview.md`。
+实现方式对齐 `/home/changzhaoxun/Project/llm_wiki` 的核心资料路由：原始文件进入 `raw/sources/`，每个资料生成 `wiki/sources/<source-summary-slug>.md`，从 `[[wikilink]]` 派生的知识点进入 `wiki/concepts/`，批量导入文件夹时会把子目录映射为 `wiki/collections/`，并维护 `wiki/index.md`、`wiki/log.md`、`wiki/overview.md`。
 
 ## 环境
 
@@ -29,6 +29,7 @@ knowledge_base/
 │   ├── overview.md     # 全局概览
 │   ├── sources/        # 每个原始资料的 source summary
 │   ├── concepts/       # 从 [[wikilink]] 生成的知识点页
+│   ├── collections/    # 批量文件夹导入时生成的目录层级页
 │   ├── entities/
 │   ├── queries/
 │   ├── comparisons/
@@ -46,10 +47,10 @@ cd /home/changzhaoxun/Project/llm_wiki_md_ingest
 python -m md_wiki_ingest.cli --workspace /tmp/kb init
 
 # 单文件入库，支持 .md / .markdown / .pdf / .docx / .doc
-python -m md_wiki_ingest.cli --workspace /tmp/kb ingest examples/a.md
+python -m md_wiki_ingest.cli --workspace /tmp/kb ingest /data/document.md
 
-# 文件夹批量入库
-python -m md_wiki_ingest.cli --workspace /tmp/kb ingest examples
+# 文件夹批量入库，保留子文件夹结构并生成 wiki/collections/ 从属关系
+python -m md_wiki_ingest.cli --workspace /tmp/kb ingest /data/source-folder
 
 # 查询交叉引用关系
 python -m md_wiki_ingest.cli --workspace /tmp/kb links
@@ -58,36 +59,60 @@ python -m md_wiki_ingest.cli --workspace /tmp/kb links
 python -m md_wiki_ingest.cli --workspace /tmp/kb status
 ```
 
-## 使用本地 gpt-oss-20b 完整生成
+## 使用 Dify Workflow + DeepSeek
 
-默认命令只做确定性解析和 `[[wikilink]]` 关系入库，不加载大模型。要接近原版 LLM Wiki 的效果，导入时加 `--use-llm`：
+项目通过服务器上已发布的 Dify Workflow API 调用 DeepSeek，不包含本地模型加载代码。项目会把大文档切成小块，每次默认最多发送 6000 字符，并把单次返回硬限制在 5000 字符。
+
+在 Dify Workflow 的 Start 节点创建以下文本变量：
+
+```text
+task
+source_identity
+content
+chunk_number
+total_chunks
+source_summary_path
+today
+output_limit
+```
+
+使用条件分支按 `task` 路由：
+
+```text
+analyze_chunk
+  分析一个文档分块，输出精简摘要、实体、概念和关系。
+  严格控制在 output_limit 字符以内。
+
+synthesize_analysis
+  合并多个分块摘要，去重后输出整篇文档摘要。
+  严格控制在 output_limit 字符以内。
+
+generate_source_page
+  根据整篇摘要生成一个标准 Markdown source 页面。
+  正文使用 [[wikilink]] 标记重要概念。
+  严格控制在 output_limit 字符以内。
+```
+
+End 节点必须提供名为 `text` 的字符串输出变量。完整节点提示词模板见 [`docs/dify-workflow.md`](docs/dify-workflow.md)。Workflow 发布后，配置：
+
+```bash
+export DIFY_BASE_URL="http://your-dify-server/v1"
+export DIFY_API_KEY="app-your-workflow-api-key"
+```
+
+批量入库：
 
 ```bash
 python -m md_wiki_ingest.cli \
-  --workspace /tmp/kb \
-  ingest /path/to/file-or-folder \
-  --use-llm \
-  --llm-model /home/changzhaoxun/713/techmanualqa/models/gpt-oss-20b
+  --workspace /data/llm-wiki-output \
+  ingest /data/source-folder \
+  --use-dify \
+  --dify-max-input-chars 6000 \
+  --dify-max-output-chars 5000 \
+  --dify-chunk-overlap 400
 ```
 
-LLM 流程对齐原项目的两步摄入思路：
-
-1. Stage 1：模型阅读解析后的资料，输出结构化分析；
-2. Stage 2：模型按 LLM Wiki 规范输出 `---FILE: wiki/...---` 文件块；
-3. 程序只接受 `wiki/sources/`、`wiki/entities/`、`wiki/concepts/`、`wiki/queries/`、`wiki/comparisons/`、`wiki/synthesis/`、`wiki/index.md`、`wiki/log.md`、`wiki/overview.md` 这些安全路径；
-4. 如果模型漏掉 source summary，程序会自动写 fallback `wiki/sources/<source-summary-slug>.md`。
-
-可调参数：
-
-```bash
---llm-max-source-chars 60000      # 每个资料最多送入模型的字符数
---llm-analysis-tokens 1024        # 分析阶段输出预算
---llm-generation-tokens 4096      # FILE block 生成阶段输出预算
---llm-temperature 0.2
---llm-reasoning low               # low / medium / high
-```
-
-注意：`gpt-oss-20b` 首次运行会加载约 13G 权重，需要可用 GPU/内存；本项目的普通 smoke test 不加载模型。
+输入在项目端硬限制为 8000 字符以内，输出硬限制为 5000 字符以内。大文档采用逐块分析和多轮归并，不会把整份 PDF/Word 一次发送给 Dify。可通过 `--dify-output-key` 修改 End 节点输出变量名。
 
 ## HTTP 接口
 
@@ -101,17 +126,21 @@ python -m md_wiki_ingest.cli --workspace /tmp/kb serve --host 127.0.0.1 --port 8
 - `GET /relations?title=Document%20A`
 - `POST /ingest`，JSON body: `{"path": "/path/to/file-or-folder"}`
 
+启动服务前配置 `DIFY_BASE_URL` 和 `DIFY_API_KEY`，HTTP `/ingest` 会自动调用 Dify；未配置时只执行确定性解析入库。
+
 ## 验收
 
 ```bash
 python tests/smoke_test.py
+python tests/dify_test.py
 ```
 
 测试覆盖：
 
 - 单个 Markdown / PDF / Word 入库成功；
 - 文件夹批量入库成功；
-- 原始资料保留在 `raw/sources/`，知识文件按 LLM Wiki 路由到 `wiki/sources/` 和 `wiki/concepts/`；
+- 原始资料保留在 `raw/sources/`，知识文件按 LLM Wiki 路由到 `wiki/sources/`、`wiki/concepts/`、`wiki/collections/`；
 - `[[B]]`、`[[B|别名]]`、`[[B#章节]]` 关系解析入库并可查询；
+- 大文件夹的子目录会生成 collection 页面，文档和上级文件夹的从属关系写入 SQLite links 表；
 - `raw/` 下原始资料 chmod 为只读；
-- `raw/sources`、`raw/assets`、`wiki/sources`、`wiki/concepts`、`wiki/index.md`、`wiki/log.md`、`wiki/overview.md`、`schema.md`、`purpose.md` 结构存在。
+- `raw/sources`、`raw/assets`、`wiki/sources`、`wiki/concepts`、`wiki/collections`、`wiki/index.md`、`wiki/log.md`、`wiki/overview.md`、`schema.md`、`purpose.md` 结构存在。

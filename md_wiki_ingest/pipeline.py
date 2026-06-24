@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from .llm import GeneratedFile, LocalGptOssGenerator, LocalLlmConfig
+from .dify import DifyWorkflowConfig, DifyWorkflowGenerator, GeneratedFile
 from .models import IngestedDocument
 from .parsers import SUPPORTED_EXTENSIONS, parse_source_document
 from .source_identity import source_identity_for_path, source_summary_slug_from_identity
@@ -16,10 +17,21 @@ WIKI_TYPE_DIRS = {
     "source": "sources",
     "entity": "entities",
     "concept": "concepts",
+    "collection": "collections",
     "query": "queries",
     "comparison": "comparisons",
     "synthesis": "synthesis",
 }
+
+
+@dataclass(frozen=True)
+class DirectoryContext:
+    identity: str
+    title: str
+    slug: str
+    parent_identity: str | None
+    parent_title: str | None
+    parent_slug: str | None
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -38,6 +50,7 @@ def ensure_workspace(root: Path) -> None:
         "wiki/sources",
         "wiki/entities",
         "wiki/concepts",
+        "wiki/collections",
         "wiki/queries",
         "wiki/comparisons",
         "wiki/synthesis",
@@ -76,6 +89,7 @@ def default_schema() -> str:
 |------|-----------|---------|
 | entity | wiki/entities/ | Named things such as people, tools, organizations, datasets, standards, products |
 | concept | wiki/concepts/ | Ideas, techniques, methods, mechanisms, abstractions |
+| collection | wiki/collections/ | Folder-level groupings that preserve imported directory hierarchy |
 | source | wiki/sources/ | Source documents uploaded under raw/sources/ |
 | query | wiki/queries/ | Open questions under active investigation |
 | comparison | wiki/comparisons/ | Side-by-side analysis of related entities or concepts |
@@ -111,6 +125,7 @@ sources: []
 - Use `[[page-slug]]` syntax in page bodies.
 - Do not put `[[...]]` inside YAML fields; `related` stores bare slugs.
 - Source pages cite their original file in `sources`.
+- Collection pages preserve parent/child folder context from batch imports.
 """
 
 
@@ -204,7 +219,9 @@ def source_summary_markdown(
     body: str,
     links: list[tuple[str, str, str]],
     parser: str,
+    directory_context: DirectoryContext | None = None,
 ) -> str:
+    links = with_directory_link(links, directory_context)
     related = [target_slug for _, target_slug, _ in links]
     outgoing = "\n".join(f"- [[{target_slug}]] — {label}" for _, target_slug, label in links) or "- None"
     return "\n".join([
@@ -219,6 +236,7 @@ def source_summary_markdown(
         f"- Parser: `{parser}`",
         f"- SHA256: `{sha256}`",
         "",
+        directory_context_section(directory_context),
         "## Extracted Links",
         "",
         outgoing,
@@ -245,11 +263,182 @@ def concept_markdown(title: str, slug: str, source_identity: str, source_slug: s
     ])
 
 
-def ingest_path(workspace: Path, input_path: Path, llm_config: LocalLlmConfig | None = None) -> list[IngestedDocument]:
+def directory_context_for_source(import_root: Path, source: Path) -> DirectoryContext | None:
+    if not import_root.is_dir():
+        return None
+    try:
+        rel_parent = source.resolve().parent.relative_to(import_root.resolve())
+    except ValueError:
+        return None
+
+    root_title = import_root.name or "import-root"
+    if rel_parent == Path("."):
+        identity = root_title
+        title = root_title
+        parent_identity = None
+        parent_title = None
+    else:
+        rel_text = rel_parent.as_posix()
+        identity = f"{root_title}/{rel_text}"
+        title = rel_parent.name
+        parent_rel = rel_parent.parent
+        if parent_rel == Path("."):
+            parent_identity = root_title
+            parent_title = root_title
+        else:
+            parent_identity = f"{root_title}/{parent_rel.as_posix()}"
+            parent_title = parent_rel.name
+
+    return DirectoryContext(
+        identity=identity,
+        title=title,
+        slug=collection_slug(identity),
+        parent_identity=parent_identity,
+        parent_title=parent_title,
+        parent_slug=collection_slug(parent_identity) if parent_identity else None,
+    )
+
+
+def collection_slug(identity: str | None) -> str | None:
+    if not identity:
+        return None
+    return f"collection-{source_summary_slug_from_identity(identity)}"
+
+
+def directory_context_from_identity(identity: str) -> DirectoryContext:
+    parts = [part for part in identity.split("/") if part]
+    title = parts[-1] if parts else identity
+    parent_identity = "/".join(parts[:-1]) if len(parts) > 1 else None
+    parent_title = parts[-2] if len(parts) > 1 else None
+    return DirectoryContext(
+        identity=identity,
+        title=title,
+        slug=collection_slug(identity) or slugify(identity),
+        parent_identity=parent_identity,
+        parent_title=parent_title,
+        parent_slug=collection_slug(parent_identity) if parent_identity else None,
+    )
+
+
+def ensure_collection_page(workspace: Path, db: WikiDatabase, context: DirectoryContext | None) -> None:
+    if context is None:
+        return
+    if context.parent_identity:
+        ensure_collection_page(workspace, db, directory_context_from_identity(context.parent_identity))
+
+    links: list[tuple[str, str, str]] = []
+    if context.parent_slug and context.parent_title:
+        links.append((context.parent_title, context.parent_slug, f"parent folder: {context.parent_title}"))
+    path = workspace / "wiki" / "collections" / f"{context.slug}.md"
+    if not path.exists():
+        path.write_text(collection_markdown(context, []), encoding="utf-8")
+    doc_id = db.upsert_document(
+        title=f"Collection: {context.identity}",
+        slug=context.slug,
+        source_path=Path(""),
+        raw_path=Path(""),
+        wiki_path=path.resolve(),
+        sha256="generated-collection",
+        size_bytes=path.stat().st_size,
+    )
+    db.replace_links(doc_id, links)
+
+
+def collection_markdown(context: DirectoryContext, source_links: list[tuple[str, str]]) -> str:
+    related: list[str] = []
+    lines = [
+        frontmatter("collection", f"Collection: {context.identity}", [], related),
+        "",
+        f"# Collection: {context.identity}",
+        "",
+        "## Folder Context",
+        "",
+    ]
+    if context.parent_slug and context.parent_title:
+        lines.append(f"- Parent folder: [[{context.parent_slug}]]")
+    else:
+        lines.append("- Parent folder: None")
+    lines.extend(["", "## Sources", ""])
+    if source_links:
+        lines.extend(f"- [[{slug}]] — {identity}" for slug, identity in source_links)
+    else:
+        lines.append("- Sources are added as documents are ingested.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def add_source_to_collection_page(
+    workspace: Path,
+    db: WikiDatabase,
+    context: DirectoryContext | None,
+    source_slug: str,
+    source_identity: str,
+) -> None:
+    if context is None:
+        return
+    path = workspace / "wiki" / "collections" / f"{context.slug}.md"
+    existing = path.read_text(encoding="utf-8") if path.exists() else collection_markdown(context, [])
+    source_line = f"- [[{source_slug}]] - {source_identity}"
+    if f"[[{source_slug}]]" not in existing:
+        placeholder = "- Sources are added as documents are ingested."
+        if placeholder in existing:
+            existing = existing.replace(placeholder, source_line)
+        else:
+            existing = existing.rstrip() + "\n" + source_line + "\n"
+        path.write_text(existing, encoding="utf-8")
+    doc_id = db.upsert_document(
+        title=f"Collection: {context.identity}",
+        slug=context.slug,
+        source_path=Path(""),
+        raw_path=Path(""),
+        wiki_path=path.resolve(),
+        sha256="generated-collection",
+        size_bytes=path.stat().st_size,
+    )
+    db.replace_links(doc_id, extract_wikilinks(existing))
+
+
+def directory_context_section(context: DirectoryContext | None) -> str:
+    if context is None:
+        return ""
+    return "\n".join([
+        "## Directory Context",
+        "",
+        f"- Parent folder: [[{context.slug}]] — {context.identity}",
+        "",
+    ])
+
+
+def with_directory_link(
+    links: list[tuple[str, str, str]],
+    context: DirectoryContext | None,
+) -> list[tuple[str, str, str]]:
+    if context is None:
+        return links
+    collection_link = (context.title, context.slug, f"belongs to {context.identity}")
+    if any(target_slug == context.slug for _, target_slug, _ in links):
+        return links
+    return [*links, collection_link]
+
+
+def add_directory_context_to_markdown(content: str, context: DirectoryContext | None) -> str:
+    if context is None or "## Directory Context" in content:
+        return content
+    section = directory_context_section(context).rstrip()
+    if not section:
+        return content
+    return content.rstrip() + "\n\n" + section + "\n"
+
+
+def ingest_path(
+    workspace: Path,
+    input_path: Path,
+    dify_config: DifyWorkflowConfig | None = None,
+) -> list[IngestedDocument]:
     ensure_workspace(workspace)
     set_raw_writable(workspace)
     db = WikiDatabase(workspace / ".llm-wiki" / "llm_wiki.db")
-    llm = LocalGptOssGenerator(llm_config) if llm_config else None
+    dify = DifyWorkflowGenerator(dify_config) if dify_config else None
     ingested: list[IngestedDocument] = []
     try:
         files = discover_inputs(input_path)
@@ -266,13 +455,15 @@ def ingest_path(workspace: Path, input_path: Path, llm_config: LocalLlmConfig | 
             source_identity = source_identity_for_path(workspace, raw_path)
             source_slug = source_summary_slug_from_identity(source_identity)
             wiki_path = workspace / "wiki" / "sources" / f"{source_slug}.md"
+            directory_context = directory_context_for_source(input_path, source)
+            ensure_collection_page(workspace, db, directory_context)
 
             source_summary_path = f"wiki/sources/{source_slug}.md"
-            if llm:
-                source_doc_id, link_count = ingest_with_llm(
+            if dify:
+                source_doc_id, link_count = ingest_with_dify(
                     workspace=workspace,
                     db=db,
-                    llm=llm,
+                    dify=dify,
                     source=source,
                     raw_path=raw_path,
                     source_identity=source_identity,
@@ -282,9 +473,10 @@ def ingest_path(workspace: Path, input_path: Path, llm_config: LocalLlmConfig | 
                     sha256=digest,
                     parser=parsed.parser,
                     size_bytes=len(data),
+                    directory_context=directory_context,
                 )
             else:
-                source_doc_id, link_count = ingest_without_llm(
+                source_doc_id, link_count = ingest_basic(
                     workspace=workspace,
                     db=db,
                     source=source,
@@ -295,7 +487,9 @@ def ingest_path(workspace: Path, input_path: Path, llm_config: LocalLlmConfig | 
                     sha256=digest,
                     parser=parsed.parser,
                     size_bytes=len(data),
+                    directory_context=directory_context,
                 )
+            add_source_to_collection_page(workspace, db, directory_context, source_slug, source_identity)
             ingested.append(
                 IngestedDocument(
                     id=source_doc_id,
@@ -320,7 +514,7 @@ def ingest_path(workspace: Path, input_path: Path, llm_config: LocalLlmConfig | 
 
 
 
-def ingest_without_llm(
+def ingest_basic(
     *,
     workspace: Path,
     db: WikiDatabase,
@@ -332,6 +526,7 @@ def ingest_without_llm(
     sha256: str,
     parser: str,
     size_bytes: int,
+    directory_context: DirectoryContext | None = None,
 ) -> tuple[int, int]:
     links = extract_wikilinks(source_text)
     wiki_path = workspace / "wiki" / "sources" / f"{source_slug}.md"
@@ -343,6 +538,7 @@ def ingest_without_llm(
         body=source_text,
         links=links,
         parser=parser,
+        directory_context=directory_context,
     )
     wiki_path.write_text(wiki_text, encoding="utf-8")
     doc_id = db.upsert_document(
@@ -354,16 +550,17 @@ def ingest_without_llm(
         sha256=sha256,
         size_bytes=size_bytes,
     )
+    links = with_directory_link(links, directory_context)
     db.replace_links(doc_id, links)
     ensure_link_target_pages(workspace, db, links, source_identity, source_slug)
     return doc_id, len(links)
 
 
-def ingest_with_llm(
+def ingest_with_dify(
     *,
     workspace: Path,
     db: WikiDatabase,
-    llm: LocalGptOssGenerator,
+    dify: DifyWorkflowGenerator,
     source: Path,
     raw_path: Path,
     source_identity: str,
@@ -373,28 +570,28 @@ def ingest_with_llm(
     sha256: str,
     parser: str,
     size_bytes: int,
+    directory_context: DirectoryContext | None = None,
 ) -> tuple[int, int]:
-    schema = read_optional(workspace / "schema.md")
-    purpose = read_optional(workspace / "purpose.md")
-    index = read_optional(workspace / "wiki" / "index.md")
-    overview = read_optional(workspace / "wiki" / "overview.md")
-    analysis = llm.analyze_source(
-        schema=schema,
-        purpose=purpose,
+    analysis = dify.analyze_source(
         source_identity=source_identity,
         source_text=source_text,
     )
-    files = llm.generate_files(
-        schema=schema,
-        purpose=purpose,
-        index=index,
-        overview=overview,
+    files = dify.generate_files(
         source_identity=source_identity,
         source_summary_path=source_summary_path,
-        source_text=source_text,
         analysis=analysis,
         today=today(),
     )
+    files = [
+        GeneratedFile(
+            f.relative_path,
+            add_directory_context_to_markdown(
+                repair_generated_frontmatter(f.content, source_identity),
+                directory_context if f.relative_path == source_summary_path else None,
+            ),
+        )
+        for f in files
+    ]
     written = write_generated_files(workspace, files)
 
     if source_summary_path not in written:
@@ -407,6 +604,7 @@ def ingest_with_llm(
             body=analysis or source_text,
             links=fallback_links,
             parser=parser,
+            directory_context=directory_context,
         )
         target = workspace / source_summary_path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -433,7 +631,7 @@ def ingest_with_llm(
             title = page_title
             source_path = Path("")
             raw_doc_path = Path("")
-            digest = "generated-by-llm"
+            digest = "generated-by-dify"
             bytes_count = len(content.encode("utf-8"))
         doc_id = db.upsert_document(
             title=title,
@@ -463,6 +661,40 @@ def ingest_with_llm(
         source_link_count = len(extract_wikilinks(read_optional(source_path)))
     ensure_link_target_pages(workspace, db, extract_wikilinks(read_optional(workspace / source_summary_path)), source_identity, source_slug)
     return source_doc_id, source_link_count
+
+
+def repair_generated_frontmatter(content: str, source_identity: str) -> str:
+    lines = content.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return content
+    end = None
+    for i in range(1, min(len(lines), 80)):
+        if lines[i].strip() == "---":
+            end = i
+            break
+    if end is None:
+        return content
+
+    fm = lines[1:end]
+    body = lines[end:]
+    source_line = f'sources: ["{source_identity}"]'
+    replaced = False
+    repaired: list[str] = []
+    for line in fm:
+        if line.strip().startswith("sources:"):
+            value = line.split(":", 1)[1].strip()
+            if value in {"[]", "", "null", "None"}:
+                repaired.append(source_line)
+            elif source_identity not in value:
+                repaired.append(source_line)
+            else:
+                repaired.append(line)
+            replaced = True
+        else:
+            repaired.append(line)
+    if not replaced:
+        repaired.append(source_line)
+    return "\n".join(["---", *repaired, *body]) + ("\n" if content.endswith("\n") else "")
 
 
 def write_generated_files(workspace: Path, files: list[GeneratedFile]) -> dict[str, str]:
@@ -509,9 +741,11 @@ def ensure_link_target_pages(
     source_slug: str,
 ) -> None:
     for target_title, target_slug, _ in links:
+        existing = existing_wiki_page_for_slug(workspace, target_slug)
+        if existing is not None and f"/wiki/collections/{target_slug}.md" in existing.as_posix():
+            continue
         path = workspace / "wiki" / "concepts" / f"{target_slug}.md"
-        if not path.exists():
-            path.write_text(concept_markdown(target_title, target_slug, source_identity, source_slug), encoding="utf-8")
+        path.write_text(concept_markdown(target_title, target_slug, source_identity, source_slug), encoding="utf-8")
         db.upsert_document(
             title=target_title,
             slug=target_slug,
@@ -521,6 +755,14 @@ def ensure_link_target_pages(
             sha256="generated-concept",
             size_bytes=path.stat().st_size,
         )
+
+
+def existing_wiki_page_for_slug(workspace: Path, slug: str) -> Path | None:
+    for dirname in WIKI_TYPE_DIRS.values():
+        path = workspace / "wiki" / dirname / f"{slug}.md"
+        if path.exists():
+            return path
+    return None
 
 
 def infer_type_from_wiki_path(path: str) -> str:
@@ -535,7 +777,7 @@ def infer_type_from_wiki_path(path: str) -> str:
 
 def rebuild_index(workspace: Path, db: WikiDatabase) -> None:
     docs = db.list_documents()
-    grouped: dict[str, list[dict]] = {k: [] for k in ["source", "entity", "concept", "query", "comparison", "synthesis"]}
+    grouped: dict[str, list[dict]] = {k: [] for k in ["source", "entity", "concept", "collection", "query", "comparison", "synthesis"]}
     for doc in docs:
         page_type = infer_type_from_wiki_path(doc["wiki_path"])
         if page_type in grouped:
@@ -545,6 +787,7 @@ def rebuild_index(workspace: Path, db: WikiDatabase) -> None:
         "source": "Sources",
         "entity": "Entities",
         "concept": "Concepts",
+        "collection": "Collections",
         "query": "Queries",
         "comparison": "Comparisons",
         "synthesis": "Synthesis",
@@ -563,12 +806,13 @@ def update_overview(workspace: Path, db: WikiDatabase) -> None:
     docs = db.list_documents()
     source_count = sum(1 for d in docs if infer_type_from_wiki_path(d["wiki_path"]) == "source")
     concept_count = sum(1 for d in docs if infer_type_from_wiki_path(d["wiki_path"]) == "concept")
+    collection_count = sum(1 for d in docs if infer_type_from_wiki_path(d["wiki_path"]) == "collection")
     content = "\n".join([
         frontmatter("overview", "Overview", [], []),
         "",
         "# Overview",
         "",
-        f"This wiki contains {source_count} source page(s) and {concept_count} concept page(s).",
+        f"This wiki contains {source_count} source page(s), {concept_count} concept page(s), and {collection_count} collection page(s).",
         "",
         "Use [[index]] to browse the generated LLM Wiki structure.",
         "",

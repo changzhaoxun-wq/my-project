@@ -5,12 +5,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .dify import DifyWorkflowConfig, config_from_environment
 from .pipeline import ingest_path, workspace_status
 from .storage import WikiDatabase
 
 
 class ApiHandler(BaseHTTPRequestHandler):
     workspace: Path
+    dify_config: DifyWorkflowConfig | None
 
     def write_json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -58,7 +60,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not input_path:
                 self.write_json(400, {"ok": False, "error": "missing JSON field: path"})
                 return
-            docs = ingest_path(self.workspace, Path(input_path))
+            docs = ingest_path(self.workspace, Path(input_path), dify_config=self.dify_config)
             self.write_json(
                 200,
                 {
@@ -88,6 +90,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 def run_server(workspace: Path, host: str, port: int) -> None:
     ApiHandler.workspace = workspace
+    ApiHandler.dify_config = config_from_environment()
     httpd = ThreadingHTTPServer((host, port), ApiHandler)
     print(f"Serving {workspace.resolve()} on http://{host}:{port}")
     httpd.serve_forever()
